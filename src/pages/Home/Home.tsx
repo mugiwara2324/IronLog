@@ -1,6 +1,13 @@
 import { useEffect, useRef, useState } from "react";
 import { useNavigate } from "react-router-dom";
-import { ArrowRight, CalendarDays, Check, Dumbbell, Play, RefreshCw, Trash2 } from "lucide-react";
+import ArrowRight from "lucide-react/dist/esm/icons/arrow-right.mjs";
+import CalendarDays from "lucide-react/dist/esm/icons/calendar-days.mjs";
+import Check from "lucide-react/dist/esm/icons/check.mjs";
+import Clock3 from "lucide-react/dist/esm/icons/clock-3.mjs";
+import Dumbbell from "lucide-react/dist/esm/icons/dumbbell.mjs";
+import Play from "lucide-react/dist/esm/icons/play.mjs";
+import RefreshCw from "lucide-react/dist/esm/icons/refresh-cw.mjs";
+import Trash2 from "lucide-react/dist/esm/icons/trash-2.mjs";
 
 import {
   getCurrentDayOfWeek,
@@ -12,6 +19,8 @@ import {
 import { supabase } from "../../lib/supabase";
 import { cancelActiveWorkout, syncPendingActiveWorkoutCancellations } from "../../services/activeWorkoutService";
 import { getInitialReps } from "../../utils/reps";
+import { expandDurationPlan, getDurationPlan } from "../../utils/durationPlan";
+import { useWorkoutTimer } from "../../contexts/WorkoutTimerContext";
 
 type CompletedSession = {
   id: string;
@@ -24,6 +33,8 @@ type ActiveWorkoutOverview = {
   workoutId: string;
   totalSets: number;
   completedSets: number;
+  totalDurationPhases: number;
+  completedDurationPhases: number;
   canCancel: boolean;
 };
 
@@ -47,6 +58,7 @@ function formatFirstName(name: string | null | undefined) {
 
 export default function Home() {
   const navigate = useNavigate();
+  const { attachWorkout, clearWorkout } = useWorkoutTimer();
   const [firstName, setFirstName] = useState("");
   const [workouts, setWorkouts] = useState<WorkoutTemplate[]>([]);
   const [completedSessions, setCompletedSessions] = useState<CompletedSession[]>([]);
@@ -96,21 +108,30 @@ export default function Home() {
       const activeWorkoutId = pendingCancellations === 0 ? activeResult.data?.workout_id : null;
       if (!activeWorkoutId) {
         setActiveWorkout(null);
+        clearWorkout();
       } else {
-        const { data: activeExercises, error: activeExercisesError } = await supabase
-          .from("active_workout_exercises").select("sets, done")
-          .eq("user_id", user.id).eq("workout_id", activeWorkoutId);
+        const [activeExercisesResult, workoutInfoResult] = await Promise.all([
+          supabase.from("active_workout_exercises").select("sets, done")
+            .eq("user_id", user.id).eq("workout_id", activeWorkoutId),
+          supabase.from("workouts").select("name").eq("id", activeWorkoutId).maybeSingle(),
+        ]);
+        const { data: activeExercises, error: activeExercisesError } = activeExercisesResult;
         if (activeExercisesError) throw activeExercisesError;
+        attachWorkout(user.id, activeWorkoutId, workoutInfoResult.data?.name ?? "Séance en cours");
 
         const sets = (activeExercises ?? []).flatMap((exercise) =>
-          Array.isArray(exercise.sets) ? exercise.sets as Array<{ completed?: boolean }> : [],
+          Array.isArray(exercise.sets) ? exercise.sets as Array<{ completed?: boolean; durationSeconds?: number }> : [],
         );
         const completedSets = sets.filter((set) => set.completed).length;
+        const durationSets = sets.filter((set) => Number(set.durationSeconds) > 0);
+        const completedDurationPhases = durationSets.filter((set) => set.completed).length;
         const hasCompletedExercise = (activeExercises ?? []).some((exercise) => exercise.done);
         setActiveWorkout({
           workoutId: activeWorkoutId,
           totalSets: sets.length,
           completedSets,
+          totalDurationPhases: durationSets.length,
+          completedDurationPhases,
           canCancel: completedSets === 0 && !hasCompletedExercise,
         });
       }
@@ -176,7 +197,7 @@ export default function Home() {
 
       const { data: workoutExercises, error: exercisesError } = await supabase
         .from("workout_exercises")
-        .select("exercise_id, sets, reps, weight, order, order_index")
+        .select("exercise_id, sets, reps, weight, order, order_index, duration_plan")
         .eq("workout_id", workout.id);
       if (exercisesError) throw exercisesError;
       if (!workoutExercises?.length) throw new Error("Cette séance ne contient aucun exercice.");
@@ -191,17 +212,36 @@ export default function Home() {
 
       const activeExercises = [...workoutExercises]
         .sort((a, b) => Number(a.order ?? a.order_index ?? 0) - Number(b.order ?? b.order_index ?? 0))
-        .map((exercise, index) => ({
-          user_id: user.id,
-          workout_id: workout.id,
-          exercise_id: exercise.exercise_id,
-          order: exercise.order ?? exercise.order_index ?? index + 1,
-          done: false,
-          sets: Array.from({ length: exercise.sets }, () => ({
-            weight: exercise.weight,
-            reps: getInitialReps(exercise.reps),
-          })),
-        }));
+        .map((exercise, index) => {
+          const durationPlan = getDurationPlan(exercise.duration_plan, exercise.reps, exercise.sets);
+          const sets = durationPlan.length
+            ? expandDurationPlan(durationPlan).map((stage) => ({
+              weight: 0,
+              reps: 0,
+              durationSeconds: stage.durationSeconds,
+              durationLabel: stage.name,
+              durationGroup: stage.groupName,
+              durationRound: stage.repetition,
+              durationRounds: stage.repetitions,
+              durationStageIndex: stage.stageIndex,
+              durationStageCount: stage.stageCount,
+              completed: false,
+            }))
+            : Array.from({ length: exercise.sets }, () => ({
+              weight: exercise.weight,
+              reps: getInitialReps(exercise.reps),
+              completed: false,
+            }));
+
+          return {
+            user_id: user.id,
+            workout_id: workout.id,
+            exercise_id: exercise.exercise_id,
+            order: exercise.order ?? exercise.order_index ?? index + 1,
+            done: false,
+            sets,
+          };
+        });
 
       const { error: insertExercisesError } = await supabase
         .from("active_workout_exercises").insert(activeExercises);
@@ -210,6 +250,7 @@ export default function Home() {
         throw insertExercisesError;
       }
 
+      attachWorkout(user.id, workout.id, workout.name);
       navigate(`/workout-active/${workout.id}`);
     } catch (error: unknown) {
       console.error("Erreur démarrage séance :", error);
@@ -231,6 +272,7 @@ export default function Home() {
       if (!user) throw new Error("Utilisateur non authentifié");
       const removedOnline = await cancelActiveWorkout(user.id, activeWorkout.workoutId);
       try { localStorage.removeItem(`ironlog:active-workout:${user.id}:${activeWorkout.workoutId}`); } catch { /* cache facultatif */ }
+      clearWorkout(activeWorkout.workoutId);
       setActiveWorkout(null);
       setCancellationPending(!removedOnline);
       if (!removedOnline) setErrorMessage("L’annulation est enregistrée sur cet appareil et sera synchronisée dès que possible.");
@@ -246,9 +288,10 @@ export default function Home() {
 
   const todayDay = getCurrentDayOfWeek();
   const selectedWorkout = workouts.find((workout) => workout.id === selectedWorkoutId);
-  const plannedDays = WEEK_DAYS.flatMap((day) => {
+  const visibleDays = WEEK_DAYS.flatMap((day) => {
     const sessions = workouts.filter((workout) => workout.day_of_week === day.value);
-    return sessions.length ? [{ ...day, sessions }] : [];
+    const completed = completedSessions.filter((session) => getSessionDay(session.finished_at) === day.value);
+    return sessions.length || completed.length ? [{ ...day, sessions, completed }] : [];
   });
   const completedThisWeek = completedSessions.length;
 
@@ -274,8 +317,10 @@ export default function Home() {
             <span className="home-status-pill"><span className="home-status-dot" /> En cours</span>
           </div>
           <p className="home-card-copy">
-            {activeWorkout.totalSets > 0
-              ? `${activeWorkout.completedSets} série${activeWorkout.completedSets > 1 ? "s" : ""} validée${activeWorkout.completedSets > 1 ? "s" : ""} sur ${activeWorkout.totalSets}`
+            {activeWorkout.totalSets > 0 && activeWorkout.totalDurationPhases > 0
+              ? `${activeWorkout.completedSets - activeWorkout.completedDurationPhases}/${activeWorkout.totalSets - activeWorkout.totalDurationPhases} séries · ${activeWorkout.completedDurationPhases}/${activeWorkout.totalDurationPhases} phases`
+              : activeWorkout.totalSets > 0
+                ? `${activeWorkout.completedSets} série${activeWorkout.completedSets > 1 ? "s" : ""} validée${activeWorkout.completedSets > 1 ? "s" : ""} sur ${activeWorkout.totalSets}`
               : "Ta séance est prête à reprendre."}
           </p>
           {activeWorkout.totalSets > 0 && <div className="home-progress-track" role="progressbar" aria-label="Progression de la séance" aria-valuenow={activeWorkout.completedSets} aria-valuemin={0} aria-valuemax={activeWorkout.totalSets}><span style={{ width: `${Math.round(activeWorkout.completedSets / activeWorkout.totalSets * 100)}%` }} /></div>}
@@ -324,7 +369,7 @@ export default function Home() {
       {errorMessage && <p role="alert" className="home-error">{errorMessage}</p>}
 
       <section className="home-week-overview" aria-label="Résumé de la semaine">
-        <div><span>{plannedDays.reduce((sum, day) => sum + day.sessions.length, 0)}</span><small>séances au programme</small></div>
+        <div><span>{workouts.length}</span><small>séances au programme</small></div>
         <div><span>{completedThisWeek}</span><small>réalisée{completedThisWeek > 1 ? "s" : ""} cette semaine</small></div>
       </section>
 
@@ -336,24 +381,46 @@ export default function Home() {
           </button>
         </div>
 
-        {plannedDays.length > 0 ? (
+        {visibleDays.length > 0 ? (
           <div className="home-plan-list">
-            {plannedDays.map((day) => {
-              const completed = completedSessions.filter((session) => getSessionDay(session.finished_at) === day.value);
+            {visibleDays.map((day) => {
+              const remainingPlanned = new Map<string, number>();
+              for (const workout of day.sessions) {
+                remainingPlanned.set(workout.id, (remainingPlanned.get(workout.id) ?? 0) + 1);
+              }
+              const completedWithContext = day.completed.map((session) => {
+                const remaining = remainingPlanned.get(session.workout_id) ?? 0;
+                if (remaining > 0) {
+                  remainingPlanned.set(session.workout_id, remaining - 1);
+                  return { session, status: "Jour prévu" };
+                }
+                const scheduledToday = day.sessions.some((workout) => workout.id === session.workout_id);
+                const scheduledElsewhere = workouts.some((workout) => workout.id === session.workout_id && workout.day_of_week !== day.value);
+                return { session, status: scheduledToday ? "Séance supplémentaire" : scheduledElsewhere ? "Hors jour prévu" : "En plus du programme" };
+              });
+              const pendingSessions = day.sessions.filter((workout) =>
+                !completedWithContext.some(({ session, status }) => session.workout_id === workout.id && status === "Jour prévu"),
+              );
               return (
                 <article key={day.value} className={`home-plan-day${day.value === todayDay ? " is-today" : ""}`}>
-                  <div className="home-plan-day__label"><span>{day.label}</span>{day.value === todayDay && <span className="home-today-pill">Aujourd’hui</span>}</div>
-                  <div className="home-plan-day__sessions">
-                    {day.sessions.map((workout) => {
-                      const wasCompleted = completed.some((session) => session.workout_id === workout.id);
-                      return <button key={workout.id} type="button" onClick={() => navigate(`/workouts/${workout.id}`)} className="home-plan-session">
-                        <span className="home-plan-session__mark">{wasCompleted ? <Check size={16} aria-hidden="true" /> : <Dumbbell size={15} aria-hidden="true" />}</span>
-                        <span className="home-plan-session__name">{workout.name}</span>
-                        <span className="home-plan-session__status">{wasCompleted ? "Effectuée" : "Programme"}</span>
-                        <ArrowRight size={16} aria-hidden="true" />
-                      </button>;
-                    })}
-                  </div>
+                  <div className="home-plan-day__label"><span>{day.label}</span><span className="home-plan-day__indicators">{day.completed.length > 0 && <span className="home-completed-count">{day.completed.length} faite{day.completed.length > 1 ? "s" : ""}</span>}{day.value === todayDay && <span className="home-today-pill">Aujourd’hui</span>}</span></div>
+                  {pendingSessions.length > 0 && <div className="home-plan-day__sessions">
+                    {pendingSessions.map((workout) => <button key={workout.id} type="button" onClick={() => navigate(`/workouts/${workout.id}`)} className="home-plan-session">
+                      <span className="home-plan-session__mark"><Dumbbell size={15} aria-hidden="true" /></span>
+                      <span className="home-plan-session__name">{workout.name}</span>
+                      <span className="home-plan-session__status">Programme</span>
+                      <ArrowRight size={16} aria-hidden="true" />
+                    </button>)}
+                  </div>}
+                  {completedWithContext.length > 0 && <div className="home-plan-actual"><span className="home-plan-actual__heading">Réalisé</span><div className="home-plan-day__sessions">{completedWithContext.map(({ session, status }) => {
+                    const sessionName = session.workouts?.name ?? workouts.find((item) => item.id === session.workout_id)?.name ?? "Séance";
+                    return <button key={session.id} type="button" onClick={() => navigate(`/workout-history/${session.id}`, { state: { from: "home" } })} className="home-plan-session home-plan-session--actual">
+                      <span className="home-plan-session__mark"><Check size={16} aria-hidden="true" /></span>
+                      <span className="home-plan-session__name">{sessionName}</span>
+                      <span className="home-plan-session__status"><span className="home-plan-session__context">{status}</span><span><Clock3 size={12} aria-hidden="true" />{new Date(session.finished_at).toLocaleTimeString("fr-FR", { hour: "2-digit", minute: "2-digit" })}</span></span>
+                      <ArrowRight size={16} aria-hidden="true" />
+                    </button>;
+                  })}</div></div>}
                 </article>
               );
             })}

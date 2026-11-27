@@ -1,4 +1,4 @@
-import { ChevronDown } from "lucide-react";
+import ChevronDown from "lucide-react/dist/esm/icons/chevron-down.mjs";
 import { useEffect, useState } from "react";
 import AddProgressPhoto from "./AddProgressPhoto";
 

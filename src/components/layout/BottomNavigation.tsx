@@ -1,5 +1,8 @@
 import { useEffect, useState } from "react";
-import { Dumbbell, Home, TrendingUp, User } from "lucide-react";
+import Dumbbell from "lucide-react/dist/esm/icons/dumbbell.mjs";
+import Home from "lucide-react/dist/esm/icons/house.mjs";
+import TrendingUp from "lucide-react/dist/esm/icons/trending-up.mjs";
+import User from "lucide-react/dist/esm/icons/user.mjs";
 import { NavLink } from "react-router-dom";
 
 const items = [

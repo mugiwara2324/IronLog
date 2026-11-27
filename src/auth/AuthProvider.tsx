@@ -22,25 +22,38 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [loading, setLoading] = useState(true);
 
   useEffect(() => {
+    let isMounted = true;
+    let authEventReceived = false;
+
     async function loadSession() {
-      const {
-        data: { session },
-      } = await supabase.auth.getSession();
+      try {
+        const {
+          data: { session },
+        } = await supabase.auth.getSession();
 
-      setUser(session?.user ?? null);
-
-      setLoading(false);
+        if (isMounted && !authEventReceived) setUser(session?.user ?? null);
+      } catch (error) {
+        console.error("Impossible de restaurer la session :", error);
+        if (isMounted && !authEventReceived) setUser(null);
+      } finally {
+        if (isMounted) setLoading(false);
+      }
     }
 
-    loadSession();
+    void loadSession();
 
     const {
       data: { subscription },
     } = supabase.auth.onAuthStateChange((_event, session) => {
-      setUser(session?.user ?? null);
+      authEventReceived = true;
+      if (isMounted) {
+        setUser(session?.user ?? null);
+        setLoading(false);
+      }
     });
 
     return () => {
+      isMounted = false;
       subscription.unsubscribe();
     };
   }, []);

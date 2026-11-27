@@ -52,11 +52,11 @@ export default function ExerciseFormModal({
 
   const [muscles, setMuscles] = useState<string[]>(exercise?.muscles ?? []);
 
-  const [sets, setSets] = useState(workoutExercise?.sets ?? 3);
+  const [sets, setSets] = useState(String(workoutExercise?.sets ?? 3));
 
   const [reps, setReps] = useState(workoutExercise?.reps ?? "10");
 
-  const [weight, setWeight] = useState(workoutExercise?.weight ?? 0);
+  const [weight, setWeight] = useState(String(workoutExercise?.weight ?? 0));
   const [volumeMultiplier, setVolumeMultiplier] = useState(workoutExercise?.volume_multiplier ?? 1);
 
   const [notes, setNotes] = useState(workoutExercise?.notes ?? "");
@@ -118,11 +118,11 @@ export default function ExerciseFormModal({
       .limit(1);
 
     if (data && data[0]) {
-      setSets(data[0].sets ?? 3);
+      setSets(String(data[0].sets ?? 3));
 
       setReps(data[0].reps ?? "10");
 
-      setWeight(data[0].weight ?? 0);
+      setWeight(String(data[0].weight ?? 0));
       setVolumeMultiplier(data[0].volume_multiplier ?? 1);
 
       setNotes(data[0].notes ?? "");
@@ -141,6 +141,12 @@ export default function ExerciseFormModal({
 
   async function save() {
     if (!name.trim() || saving) return;
+    const numericSets = Number(sets);
+    const numericWeight = Number(weight);
+    if (!Number.isInteger(numericSets) || numericSets < 1 || !Number.isFinite(numericWeight) || numericWeight < 0) {
+      setSaveError("Renseigne au moins une série et un poids valide.");
+      return;
+    }
     setSaving(true);
     setSaveError(null);
 
@@ -190,11 +196,11 @@ export default function ExerciseFormModal({
 
         order: order ?? 0,
 
-        sets,
+        sets: numericSets,
 
         reps,
 
-        weight,
+        weight: numericWeight,
         volume_multiplier: Number(volumeMultiplier) === 2 ? 2 : 1,
 
         notes,
@@ -246,7 +252,7 @@ export default function ExerciseFormModal({
       if (workoutExercise) {
         const { error: workoutExerciseError } = await supabase
           .from("workout_exercises")
-          .update({ exercise_id: savedExerciseId, sets, reps, weight, notes })
+          .update({ exercise_id: savedExerciseId, sets: numericSets, reps, weight: numericWeight, notes })
           .eq("id", workoutExercise.id);
 
         if (workoutExerciseError) throw workoutExerciseError;
@@ -388,8 +394,10 @@ export default function ExerciseFormModal({
           <input
             id="exercise-sets"
             type="number"
+            min="1"
+            step="1"
             value={sets}
-            onChange={(e) => setSets(Number(e.target.value))}
+            onChange={(e) => setSets(e.target.value)}
             placeholder="Séries"
             className="
             w-full
@@ -417,8 +425,10 @@ export default function ExerciseFormModal({
           <input
             id="exercise-weight"
             type="number"
+            min="0"
+            step="0.5"
             value={weight}
-            onChange={(e) => setWeight(Number(e.target.value))}
+            onChange={(e) => setWeight(e.target.value)}
             placeholder="Poids"
             className="
             w-full

@@ -1,7 +1,9 @@
 import { lazy, Suspense } from "react";
 import { BrowserRouter, Routes, Route } from "react-router-dom";
+import LoaderCircle from "lucide-react/dist/esm/icons/loader-circle.mjs";
 
 import MobileLayout from "../layouts/MobileLayout";
+import { WorkoutTimerProvider } from "../contexts/WorkoutTimerContext";
 
 import ProtectedRoute from "../auth/ProtectedRoute";
 
@@ -23,18 +25,17 @@ const Login = lazy(() => import("../auth/Login"));
 const Register = lazy(() => import("../auth/Register"));
 const ResetPassword = lazy(() => import("../auth/ResetPassword"));
 
+function PageLoading() {
+  return <div className="page-loading-state" role="status"><LoaderCircle size={22} className="animate-spin" aria-hidden="true" /><span>Chargement de la page…</span></div>;
+}
+
 export default function Router() {
   return (
     <BrowserRouter>
-      <MobileLayout>
-        <Suspense
-          fallback={
-            <div className="p-5 text-neutral-400" role="status">
-              Chargement de la page…
-            </div>
-          }
-        >
-          <Routes>
+      <WorkoutTimerProvider>
+        <MobileLayout>
+          <Suspense fallback={<PageLoading />}>
+            <Routes>
           {/* Routes publiques */}
 
           <Route path="/login" element={<Login />} />
@@ -186,9 +187,10 @@ export default function Router() {
               </ProtectedRoute>
             }
           />
-          </Routes>
-        </Suspense>
-      </MobileLayout>
+            </Routes>
+          </Suspense>
+        </MobileLayout>
+      </WorkoutTimerProvider>
     </BrowserRouter>
   );
 }

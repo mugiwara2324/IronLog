@@ -3,6 +3,7 @@ import { useEffect, useState } from "react";
 import { useParams, useNavigate, useLocation } from "react-router-dom";
 
 import { supabase } from "../../lib/supabase";
+import { formatDuration } from "../../utils/durationPlan";
 
 export default function WorkoutHistory() {
   const { id } = useParams();
@@ -199,11 +200,10 @@ export default function WorkoutHistory() {
         ) : (
           exercises.map((exercise) => {
             const isOpen = openExercise === exercise.id;
-
-            const bestWeight = Math.max(
-              ...exercise.sets.map((set: any) => Number(set.weight)),
-            );
-            const topSet = [...exercise.sets].sort((a: any, b: any) => Number(b.weight) - Number(a.weight))[0];
+            const durationSets = exercise.sets.filter((set: any) => Number(set.duration_seconds) > 0);
+            const repSets = exercise.sets.filter((set: any) => !Number(set.duration_seconds));
+            const bestWeight = Math.max(0, ...repSets.map((set: any) => Number(set.weight) || 0));
+            const topSet = [...repSets].sort((a: any, b: any) => Number(b.weight) - Number(a.weight))[0];
 
             return (
               <section key={exercise.id} className="rounded-3xl bg-neutral-900 p-5">
@@ -212,14 +212,12 @@ export default function WorkoutHistory() {
                     <h2 className="text-xl font-bold">{exercise.name}</h2>
 
                     <p className="text-neutral-400 mt-1">
-                      {exercise.sets.length} séries
+                      {durationSets.length > 0 ? `${durationSets.length} phases chronométrées` : `${exercise.sets.length} séries`}
                     </p>
                   </div>
 
                   <div className="text-right">
-                    <p className="font-bold text-lg">{bestWeight} kg × {topSet?.reps ?? "—"}</p>
-
-                    <p className="text-neutral-400 text-sm">{bestWeight === 0 ? "charge saisie · reps" : "meilleure série · reps"}</p>
+                    {durationSets.length > 0 ? <><p className="font-bold text-lg">{formatDuration(durationSets.reduce((total: number, set: any) => total + Number(set.duration_seconds), 0))}</p><p className="text-neutral-400 text-sm">durée totale</p></> : <><p className="font-bold text-lg">{bestWeight} kg × {topSet?.reps ?? "—"}</p><p className="text-neutral-400 text-sm">{bestWeight === 0 ? "charge saisie · reps" : "meilleure série · reps"}</p></>}
                   </div>
                 </button>
 
@@ -242,10 +240,10 @@ export default function WorkoutHistory() {
                                 justify-between
                                 "
                       >
-                        <span>Série {index + 1}</span>
+                        <span>{set.duration_seconds ? set.duration_label ?? `Phase ${index + 1}` : `Série ${index + 1}`}</span>
 
                         <span className="font-semibold">
-                          {set.weight} kg × {set.reps}
+                          {set.duration_seconds ? formatDuration(Number(set.duration_seconds)) : `${set.weight} kg × ${set.reps} reps`}
                         </span>
                       </div>
                     ))}

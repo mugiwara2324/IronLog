@@ -4,6 +4,7 @@ import { useParams, useNavigate } from "react-router-dom";
 
 import { deleteWorkout } from "../../services/supabaseWorkoutService";
 import { getWorkoutDetails } from "../../services/workoutDetailService";
+import { describeDurationPlan, formatDuration, getDurationPlan } from "../../utils/durationPlan";
 
 export default function WorkoutDetail() {
   const { id } = useParams();
@@ -152,14 +153,12 @@ export default function WorkoutDetail() {
               </h2>
             </div>
 
-            <p
-              className="
-              mt-3
-              text-neutral-400
-              "
-            >
-              {item.sets} séries × {item.reps}
-            </p>
+            {getDurationPlan(item.duration_plan, item.reps, item.sets).length > 0 ? <div className="mt-3 space-y-1 text-sm text-neutral-400">
+              <p>Protocole · {formatDuration(getDurationPlan(item.duration_plan, item.reps, item.sets).reduce((sum, group) => sum + group.repetitions * group.stages.reduce((subtotal, stage) => subtotal + stage.durationSeconds, 0), 0))}</p>
+              <p>{describeDurationPlan(getDurationPlan(item.duration_plan, item.reps, item.sets))}</p>
+            </div> : <p className="mt-3 text-neutral-400">{item.sets} séries × {item.reps}</p>}
+
+            <p className="mt-1 text-sm text-neutral-400">Repos prévu : {formatDuration(Number(item.rest_seconds ?? 90))}</p>
 
             <p>{item.weight === 0 ? "Poids du corps" : `${item.weight} kg`}</p>
           </div>

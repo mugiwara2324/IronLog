@@ -19,6 +19,8 @@ export async function getWorkoutDetails(workoutId: string) {
         sets,
         reps,
         weight,
+        rest_seconds,
+        duration_plan,
         order,
         order_index,
         exercises(

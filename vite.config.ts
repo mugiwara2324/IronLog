@@ -4,11 +4,21 @@ import tailwindcss from "@tailwindcss/vite";
 import { VitePWA } from "vite-plugin-pwa";
 
 export default defineConfig({
+  server: {
+    port: 5173,
+    strictPort: true,
+  },
+  optimizeDeps: {
+    exclude: ["recharts"],
+  },
   plugins: [
     react(),
     tailwindcss(),
     VitePWA({
-      registerType: "autoUpdate",
+      registerType: "prompt",
+      workbox: {
+        cleanupOutdatedCaches: true,
+      },
 
       manifest: {
         name: "IronLog",

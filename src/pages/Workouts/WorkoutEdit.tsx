@@ -1,9 +1,10 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { useNavigate, useParams } from "react-router-dom";
 
 import ExerciseFormModal from "../../components/exercises/ExerciseFormModal";
 import { supabase } from "../../lib/supabase";
 import { updateWorkout } from "../../services/supabaseWorkoutService";
+import { describeDurationPlan, formatDuration, getDurationPlan, totalDurationSeconds, type DurationGroup } from "../../utils/durationPlan";
 
 const DAYS = [
   { value: 1, label: "Lundi" },
@@ -36,6 +37,8 @@ type WorkoutExerciseRow = {
   reps: number | string;
   weight: number | string;
   volume_multiplier?: number;
+  rest_seconds?: number | string;
+  duration_plan?: DurationGroup[] | null;
   exercise?: ExerciseSummary | null;
   exerciseId?: string | number;
 };
@@ -45,6 +48,53 @@ type SavedWorkoutExercise = {
   exercise_id: string | number;
   weight: number | string;
 };
+
+function NumericDraftInput({
+  value,
+  min,
+  max,
+  onValueChange,
+  className,
+  ariaLabel,
+}: {
+  value: number;
+  min: number;
+  max: number;
+  onValueChange: (value: number) => void;
+  className: string;
+  ariaLabel: string;
+}) {
+  const [draft, setDraft] = useState(String(value));
+  const focused = useRef(false);
+
+  function commitDraft() {
+    focused.current = false;
+    const parsed = draft === "" ? min : Number(draft);
+    const normalized = Number.isFinite(parsed) ? Math.min(max, Math.max(min, parsed)) : min;
+    setDraft(String(normalized));
+    onValueChange(normalized);
+  }
+
+  return <input
+    type="text"
+    inputMode="numeric"
+    pattern="[0-9]*"
+    value={focused.current ? draft : String(value)}
+    onFocus={() => { focused.current = true; setDraft(String(value)); }}
+    onChange={(event) => {
+      const next = event.currentTarget.value;
+      if (!/^\d*$/.test(next)) return;
+      setDraft(next);
+      if (next !== "") {
+        const parsed = Number(next);
+        if (parsed >= min && parsed <= max) onValueChange(parsed);
+      }
+    }}
+    onBlur={commitDraft}
+    className={className}
+    aria-label={ariaLabel}
+  />;
+}
 
 export default function WorkoutEdit() {
   const { id } = useParams();
@@ -89,7 +139,7 @@ export default function WorkoutEdit() {
 
           if (error) throw error;
           const exercise = rawExercise as ExerciseSummary | null;
-          return { ...item, exercise };
+          return { ...item, exercise, duration_plan: getDurationPlan(item.duration_plan, item.reps, Number(item.sets)) };
         }),
       );
 
@@ -140,12 +190,60 @@ export default function WorkoutEdit() {
     await load();
   }
 
-  function updateExercise(exerciseId: string | number, field: "sets" | "reps" | "weight" | "volume_multiplier", value: string | number) {
+  function updateExercise(exerciseId: string | number, field: "sets" | "reps" | "weight" | "volume_multiplier" | "rest_seconds" | "duration_plan", value: string | number | DurationGroup[] | null) {
     setExercises((previous) =>
       previous.map((item) =>
         item.id === exerciseId ? { ...item, [field]: value } : item,
       ),
     );
+  }
+
+  function toggleDurationMode(item: WorkoutExerciseRow, enabled: boolean) {
+    const currentPlan = getDurationPlan(item.duration_plan, item.reps, Number(item.sets));
+    const nextPlan = enabled
+      ? currentPlan.length ? currentPlan : [{ name: "Bloc 1", repetitions: Math.max(1, Number(item.sets) || 1), stages: [{ name: "Effort", durationSeconds: 60 }] }]
+      : null;
+    updateExercise(item.id, "duration_plan", nextPlan);
+    if (enabled && currentPlan.length === 0) updateExercise(item.id, "rest_seconds", 0);
+    if (!enabled && !item.duration_plan?.length && getDurationPlan(null, item.reps, Number(item.sets)).length > 0) {
+      updateExercise(item.id, "reps", "10–12");
+    }
+  }
+
+  function updateDurationGroup(item: WorkoutExerciseRow, groupIndex: number, patch: Partial<DurationGroup>) {
+    const plan = (item.duration_plan ?? getDurationPlan(item.duration_plan, item.reps, Number(item.sets))).map((group, index) => index === groupIndex ? { ...group, ...patch } : group);
+    updateExercise(item.id, "duration_plan", plan);
+  }
+
+  function updateDurationStage(item: WorkoutExerciseRow, groupIndex: number, stageIndex: number, patch: { name?: string; durationSeconds?: number }) {
+    const plan = (item.duration_plan ?? getDurationPlan(item.duration_plan, item.reps, Number(item.sets))).map((group, index) => index === groupIndex
+      ? { ...group, stages: group.stages.map((stage, currentIndex) => currentIndex === stageIndex ? { ...stage, ...patch } : stage) }
+      : group);
+    updateExercise(item.id, "duration_plan", plan);
+  }
+
+  function addDurationGroup(item: WorkoutExerciseRow) {
+    const plan = item.duration_plan ?? getDurationPlan(item.duration_plan, item.reps, Number(item.sets));
+    updateExercise(item.id, "duration_plan", [...plan, { name: `Bloc ${plan.length + 1}`, repetitions: 1, stages: [{ name: "Phase", durationSeconds: 60 }] }]);
+  }
+
+  function addDurationStage(item: WorkoutExerciseRow, groupIndex: number) {
+    const plan = (item.duration_plan ?? getDurationPlan(item.duration_plan, item.reps, Number(item.sets))).map((group, index) => index === groupIndex
+      ? { ...group, stages: [...group.stages, { name: "Nouvelle phase", durationSeconds: 60 }] }
+      : group);
+    updateExercise(item.id, "duration_plan", plan);
+  }
+
+  function removeDurationGroup(item: WorkoutExerciseRow, groupIndex: number) {
+    const plan = (item.duration_plan ?? getDurationPlan(item.duration_plan, item.reps, Number(item.sets))).filter((_, index) => index !== groupIndex);
+    updateExercise(item.id, "duration_plan", plan.length ? plan : [{ name: "Bloc 1", repetitions: 1, stages: [{ name: "Effort", durationSeconds: 60 }] }]);
+  }
+
+  function removeDurationStage(item: WorkoutExerciseRow, groupIndex: number, stageIndex: number) {
+    const plan = (item.duration_plan ?? getDurationPlan(item.duration_plan, item.reps, Number(item.sets))).map((group, index) => index === groupIndex
+      ? { ...group, stages: group.stages.filter((_, currentIndex) => currentIndex !== stageIndex) }
+      : group).filter((group) => group.stages.length > 0);
+    updateExercise(item.id, "duration_plan", plan.length ? plan : [{ name: "Bloc 1", repetitions: 1, stages: [{ name: "Effort", durationSeconds: 60 }] }]);
   }
 
   function moveExercise(index: number, direction: number) {
@@ -169,8 +267,13 @@ export default function WorkoutEdit() {
       setErrorMessage("Donne un nom à ta séance avant de l’enregistrer.");
       return;
     }
-    if (exercises.some((item) => Number(item.sets) < 1 || !String(item.reps ?? "").trim() || Number(item.weight) < 0)) {
-      setErrorMessage("Vérifie les séries, les répétitions et la charge de chaque exercice.");
+    if (exercises.some((item) => {
+      const durationPlan = getDurationPlan(item.duration_plan, item.reps, Number(item.sets));
+      const durationMode = durationPlan.length > 0;
+      if (durationMode) return durationPlan.length === 0 || durationPlan.some((group) => group.repetitions < 1 || !group.name.trim() || group.stages.length === 0 || group.stages.some((stage) => !stage.name.trim() || stage.durationSeconds < 1));
+      return Number(item.sets) < 1 || !String(item.reps ?? "").trim() || Number(item.weight) < 0;
+    })) {
+      setErrorMessage("Vérifie les séries, les répétitions, les charges et les durées de chaque phase.");
       return;
     }
 
@@ -207,8 +310,10 @@ export default function WorkoutEdit() {
             .update({
               sets: Number(item.sets),
               reps: String(item.reps).trim(),
-              weight: Number(item.weight),
-              volume_multiplier: Number(item.volume_multiplier) === 2 ? 2 : 1,
+              duration_plan: getDurationPlan(item.duration_plan, item.reps, Number(item.sets)).length ? getDurationPlan(item.duration_plan, item.reps, Number(item.sets)) : null,
+              rest_seconds: Math.max(0, Number(item.rest_seconds ?? 90)),
+              weight: getDurationPlan(item.duration_plan, item.reps, Number(item.sets)).length ? 0 : Number(item.weight),
+              volume_multiplier: getDurationPlan(item.duration_plan, item.reps, Number(item.sets)).length ? 1 : Number(item.volume_multiplier) === 2 ? 2 : 1,
               order: position,
               order_index: position,
             })
@@ -302,8 +407,11 @@ export default function WorkoutEdit() {
       </button>
 
       <div className="mt-6 space-y-4">
-        {exercises.map((item, index) => (
-          <section key={item.id} className="rounded-3xl bg-neutral-900 p-5">
+        {exercises.map((item, index) => {
+          const inferredPlan = getDurationPlan(item.duration_plan, item.reps, Number(item.sets));
+          const durationMode = inferredPlan.length > 0;
+          const durationPlan = inferredPlan;
+          return <section key={item.id} className="rounded-3xl bg-neutral-900 p-5">
             <div className="flex items-center justify-between gap-3">
               <div>
                 <p className="text-xs font-semibold text-neutral-500">EXERCICE {String(index + 1).padStart(2, "0")}</p>
@@ -315,7 +423,52 @@ export default function WorkoutEdit() {
               </div>
             </div>
 
-            <div className="mt-4 grid gap-3 sm:grid-cols-3">
+            <div className="mt-4 grid grid-cols-2 gap-2 rounded-2xl bg-neutral-800 p-1">
+              <button type="button" aria-pressed={!durationMode} onClick={() => toggleDurationMode(item, false)} className={`rounded-xl px-3 py-2 text-sm font-semibold transition ${!durationMode ? "bg-neutral-600 text-white" : "text-neutral-400"}`}>Répétitions</button>
+              <button type="button" aria-pressed={durationMode} onClick={() => toggleDurationMode(item, true)} className={`rounded-xl px-3 py-2 text-sm font-semibold transition ${durationMode ? "bg-neutral-600 text-white" : "text-neutral-400"}`}>Durée & intervalles</button>
+            </div>
+
+            {durationMode ? <div className="mt-4 space-y-3">
+              <p className="text-sm text-neutral-400">Construis tes blocs dans l’ordre. Un bloc peut contenir plusieurs phases et se répéter, idéal pour un échauffement, un fractionné ou une récupération.</p>
+              {durationPlan.map((group, groupIndex) => <section key={`${item.id}-block-${groupIndex}`} className="rounded-2xl border border-neutral-700/70 bg-neutral-800/60 p-4">
+                <div className="grid gap-3 sm:grid-cols-[minmax(0,1fr)_130px_auto] sm:items-end">
+                  <label>
+                    <span className="mb-2 block text-xs font-semibold text-neutral-400">Nom du bloc</span>
+                    <input value={group.name} onChange={(event) => updateDurationGroup(item, groupIndex, { name: event.target.value })} className="w-full rounded-xl bg-neutral-800 p-3" placeholder="Fractionné" />
+                  </label>
+                  <label>
+                    <span className="mb-2 block text-xs font-semibold text-neutral-400">Répéter</span>
+                    <NumericDraftInput value={group.repetitions} min={1} max={30} onValueChange={(repetitions) => updateDurationGroup(item, groupIndex, { repetitions })} className="w-full rounded-xl bg-neutral-800 p-3" ariaLabel={`Nombre de répétitions du bloc ${group.name}`} />
+                  </label>
+                  <button type="button" onClick={() => removeDurationGroup(item, groupIndex)} disabled={durationPlan.length <= 1} className="rounded-xl px-3 py-3 text-sm font-semibold text-red-300 disabled:opacity-35">Retirer le bloc</button>
+                </div>
+                <div className="mt-3 space-y-2">
+                  {group.stages.map((stage, stageIndex) => <div key={`${item.id}-${groupIndex}-${stageIndex}`} className="grid gap-2 rounded-xl bg-neutral-800 p-3 sm:grid-cols-[minmax(0,1fr)_minmax(180px,220px)_auto] sm:items-end">
+                    <label>
+                      <span className="mb-2 block text-xs font-semibold text-neutral-400">Phase {stageIndex + 1}</span>
+                      <input value={stage.name} onChange={(event) => updateDurationStage(item, groupIndex, stageIndex, { name: event.target.value })} className="w-full rounded-lg bg-neutral-900 p-3" placeholder="Effort rapide" />
+                    </label>
+                    <fieldset className="min-w-0">
+                      <legend className="mb-2 text-xs font-semibold text-neutral-400">Durée</legend>
+                      <div className="grid grid-cols-2 gap-2">
+                        <label>
+                          <span className="mb-1 block text-[11px] text-neutral-500">Minutes</span>
+                          <NumericDraftInput value={Math.floor(stage.durationSeconds / 60)} min={0} max={1439} onValueChange={(minutes) => updateDurationStage(item, groupIndex, stageIndex, { durationSeconds: minutes * 60 + stage.durationSeconds % 60 })} className="w-full rounded-lg bg-neutral-900 p-3" ariaLabel={`Minutes pour ${stage.name || `phase ${stageIndex + 1}`}`} />
+                        </label>
+                        <label>
+                          <span className="mb-1 block text-[11px] text-neutral-500">Secondes</span>
+                          <NumericDraftInput value={stage.durationSeconds % 60} min={0} max={59} onValueChange={(seconds) => updateDurationStage(item, groupIndex, stageIndex, { durationSeconds: Math.floor(stage.durationSeconds / 60) * 60 + seconds })} className="w-full rounded-lg bg-neutral-900 p-3" ariaLabel={`Secondes pour ${stage.name || `phase ${stageIndex + 1}`}`} />
+                        </label>
+                      </div>
+                    </fieldset>
+                    <button type="button" onClick={() => removeDurationStage(item, groupIndex, stageIndex)} disabled={group.stages.length <= 1} className="rounded-lg px-3 py-3 text-sm text-red-300 disabled:opacity-35">Retirer</button>
+                  </div>)}
+                </div>
+                <button type="button" onClick={() => addDurationStage(item, groupIndex)} className="mt-3 rounded-xl px-3 py-2 text-sm font-semibold text-[var(--accent)]">+ Ajouter une phase</button>
+              </section>)}
+              <button type="button" onClick={() => addDurationGroup(item)} className="w-full rounded-xl border border-dashed border-neutral-600 px-3 py-3 text-sm font-semibold text-[var(--accent)]">+ Ajouter un bloc</button>
+              <p className="text-xs text-neutral-400">Durée totale programmée : {formatDuration(totalDurationSeconds(durationPlan))}<span className="block">{describeDurationPlan(durationPlan)}</span></p>
+            </div> : <div className="mt-4 grid gap-3 sm:grid-cols-3">
               <label>
                 <span className="mb-2 block text-xs font-semibold text-neutral-400">Séries</span>
                 <input type="number" min="1" value={item.sets} onChange={(event) => updateExercise(item.id, "sets", event.target.value)} className="w-full rounded-xl bg-neutral-800 p-3" />
@@ -328,17 +481,23 @@ export default function WorkoutEdit() {
                 <span className="mb-2 block text-xs font-semibold text-neutral-400">Charge de départ (kg)</span>
                 <input type="number" min="0" step="0.5" value={item.weight} onChange={(event) => updateExercise(item.id, "weight", event.target.value)} className="w-full rounded-xl bg-neutral-800 p-3" />
               </label>
-            </div>
-            <label className="mt-3 flex items-center gap-3 rounded-xl bg-neutral-800 p-3">
+            </div>}
+            <label className="mt-3 block">
+              <span className="mb-2 block text-xs font-semibold text-neutral-400">Temps de repos après une série ou un tour</span>
+              <select value={item.rest_seconds ?? 90} onChange={(event) => updateExercise(item.id, "rest_seconds", Number(event.target.value))} className="w-full rounded-xl bg-neutral-800 p-3">
+                {[0, 30, 45, 60, 90, 120, 150, 180, 240].map((seconds) => <option key={seconds} value={seconds}>{seconds === 0 ? "Aucun repos automatique" : formatDuration(seconds)}</option>)}
+              </select>
+            </label>
+            {!durationMode && <label className="mt-3 flex items-center gap-3 rounded-xl bg-neutral-800 p-3">
               <input type="checkbox" checked={Number(item.volume_multiplier ?? 1) === 2} onChange={(event) => updateExercise(item.id, "volume_multiplier", event.target.checked ? 2 : 1)} />
               <span className="text-sm">Compter les deux haltères ou les deux côtés (volume ×2)</span>
-            </label>
+            </label>}
 
             <button type="button" onClick={() => void deleteExercise(item.id)} className="mt-4 text-sm font-semibold text-red-400">
               Retirer l’exercice
             </button>
-          </section>
-        ))}
+          </section>;
+        })}
       </div>
 
       {errorMessage && <p role="alert" className="mt-4 text-sm text-red-400">{errorMessage}</p>}

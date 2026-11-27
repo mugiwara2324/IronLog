@@ -1,22 +1,30 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useNavigate, useParams } from "react-router-dom";
-import {
-  Check,
-  CheckCircle2,
-  ChevronDown,
-  ChevronUp,
-  Cloud,
-  CloudOff,
-  LoaderCircle,
-  RefreshCw,
-} from "lucide-react";
+import Check from "lucide-react/dist/esm/icons/check.mjs";
+import CheckCircle2 from "lucide-react/dist/esm/icons/circle-check.mjs";
+import ChevronDown from "lucide-react/dist/esm/icons/chevron-down.mjs";
+import ChevronUp from "lucide-react/dist/esm/icons/chevron-up.mjs";
+import Cloud from "lucide-react/dist/esm/icons/cloud.mjs";
+import CloudOff from "lucide-react/dist/esm/icons/cloud-off.mjs";
+import LoaderCircle from "lucide-react/dist/esm/icons/loader-circle.mjs";
+import Play from "lucide-react/dist/esm/icons/play.mjs";
+import RefreshCw from "lucide-react/dist/esm/icons/refresh-cw.mjs";
 
 import { supabase } from "../../lib/supabase";
 import { cancelActiveWorkout } from "../../services/activeWorkoutService";
+import { useWorkoutTimer, type NextDurationTimer } from "../../contexts/WorkoutTimerContext";
+import { expandDurationPlan, formatDuration, getDurationPlan, type DurationGroup } from "../../utils/durationPlan";
 
 type SetEntry = {
   weight: number | string;
   reps: number | string;
+  durationSeconds?: number | string;
+  durationLabel?: string;
+  durationGroup?: string;
+  durationRound?: number;
+  durationRounds?: number;
+  durationStageIndex?: number;
+  durationStageCount?: number;
   completed: boolean;
 };
 
@@ -32,6 +40,8 @@ type WorkoutExerciseInfo = {
   weight?: string | number;
   sets?: number;
   volume_multiplier?: number;
+  duration_plan?: DurationGroup[] | null;
+  rest_seconds?: number;
 };
 
 type SupabaseActiveExercise = {
@@ -90,6 +100,7 @@ function readDraft(key: string): SessionDraft | null {
 
 function targetRepRange(value: unknown) {
   const text = String(value ?? "");
+  if (/\d+(?:[.,]\d+)?(?:\s*(?:-|–|—|à|a|to)\s*\d+(?:[.,]\d+)?)?\s*(?:minutes?|mins?|secondes?|seconds?|secs?|s)\s*$/i.test(text)) return null;
   const rangeMatch = text.match(/(\d+(?:[.,]\d+)?)\s*(?:-|–|—|à|a|to)\s*(\d+(?:[.,]\d+)?)/i);
   if (rangeMatch) {
     const first = Number(rangeMatch[1].replace(",", "."));
@@ -111,13 +122,27 @@ function normalizeExercise(
   workoutExercise: WorkoutExerciseInfo | null,
 ): ActiveExercise {
   const rawSets: unknown[] = Array.isArray(item.sets) ? item.sets : [];
-  const sets: SetEntry[] = rawSets.map((value) => {
+  const durationPlan = getDurationPlan(workoutExercise?.duration_plan, workoutExercise?.reps, workoutExercise?.sets);
+  const expandedPlan = expandDurationPlan(durationPlan);
+  const sets: SetEntry[] = rawSets.map((value, index) => {
     const set = value && typeof value === "object" ? value as Record<string, unknown> : {};
     const weight = set.weight;
     const reps = set.reps;
+    const plannedSegment = expandedPlan[index];
     return {
       weight: typeof weight === "number" || typeof weight === "string" ? weight : 0,
       reps: typeof reps === "number" || typeof reps === "string" ? reps : 0,
+      ...(durationPlan.length ? {
+        durationSeconds: typeof set.durationSeconds === "number" || typeof set.durationSeconds === "string"
+          ? set.durationSeconds
+          : typeof reps === "number" || typeof reps === "string" ? reps : plannedSegment?.durationSeconds ?? 0,
+        durationLabel: typeof set.durationLabel === "string" ? set.durationLabel : plannedSegment?.name ?? "Phase chronométrée",
+        durationGroup: typeof set.durationGroup === "string" ? set.durationGroup : plannedSegment?.groupName ?? "Bloc",
+        durationRound: typeof set.durationRound === "number" ? set.durationRound : plannedSegment?.repetition ?? 1,
+        durationRounds: typeof set.durationRounds === "number" ? set.durationRounds : plannedSegment?.repetitions ?? 1,
+        durationStageIndex: typeof set.durationStageIndex === "number" ? set.durationStageIndex : plannedSegment?.stageIndex ?? 0,
+        durationStageCount: typeof set.durationStageCount === "number" ? set.durationStageCount : plannedSegment?.stageCount ?? 1,
+      } : {}),
       completed: Boolean(set.completed || item.done),
     };
   });
@@ -131,7 +156,7 @@ function normalizeExercise(
     sets,
     comment: item.comment ?? "",
     exercise,
-    workoutExercise,
+    workoutExercise: workoutExercise ? { ...workoutExercise, duration_plan: durationPlan } : null,
   };
 }
 
@@ -154,6 +179,18 @@ export default function WorkoutActive() {
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [expandedExerciseId, setExpandedExerciseId] = useState<string | null>(null);
   const [setError, setSetError] = useState<{ exerciseId: string; message: string } | null>(null);
+  const [pendingDurationStart, setPendingDurationStart] = useState<{ exerciseId: string; setIndex: number; seconds: number; label: string } | null>(null);
+  const {
+    timer: sessionTimer,
+    attachWorkout,
+    clearWorkout,
+    startRestTimer: setRestTimer,
+    startDurationTimer: setDurationTimer,
+    resumeTimer: resumeSessionTimer,
+    stopTimer,
+    resetTimer,
+    acknowledgeCompletion,
+  } = useWorkoutTimer();
 
   const latestExercises = useRef<ActiveExercise[]>([]);
   const revision = useRef(0);
@@ -166,6 +203,7 @@ export default function WorkoutActive() {
   const currentActiveWorkoutId = useRef<string | null>(null);
   const currentCacheKey = useRef<string | null>(null);
   const startedAt = useRef(new Date().toISOString());
+  const validateSetRef = useRef<(exerciseId: string, setIndex: number, durationOverride?: number, startRest?: boolean) => void>(() => undefined);
 
   const loadExercises = useCallback(async () => {
     if (!id) {
@@ -187,7 +225,9 @@ export default function WorkoutActive() {
       const key = cacheKey(user.id, id);
       currentCacheKey.current = key;
       const { data: workoutInfo } = await supabase.from("workouts").select("name").eq("id", id).maybeSingle();
-      setWorkoutName(workoutInfo?.name ?? "");
+      const loadedWorkoutName = workoutInfo?.name ?? "";
+      setWorkoutName(loadedWorkoutName);
+      attachWorkout(user.id, id, loadedWorkoutName || "Séance en cours");
       const draft = readDraft(key);
       const hasLocalDraft = Boolean(draft && draft.userId === user.id && draft.workoutId === id);
       const useCachedDraft = hasLocalDraft && (draft?.dirty === true || !navigator.onLine);
@@ -231,25 +271,25 @@ export default function WorkoutActive() {
       }
 
       const activeItems = (activeRows ?? []) as unknown as SupabaseActiveExercise[];
+      const { data: plannedRows, error: plannedRowsError } = await supabase
+        .from("workout_exercises")
+        .select("*")
+        .eq("workout_id", id)
+        .order("order", { ascending: true });
+      if (plannedRowsError) throw plannedRowsError;
+
       const fullExercises = await Promise.all(
         activeItems.map(async (item) => {
-          const [exerciseResult, workoutExerciseResult] = await Promise.all([
-            supabase.from("exercises").select("*").eq("id", item.exercise_id).maybeSingle(),
-            supabase
-              .from("workout_exercises")
-              .select("*")
-              .eq("workout_id", id)
-              .eq("exercise_id", item.exercise_id)
-              .maybeSingle(),
-          ]);
+          const exerciseResult = await supabase.from("exercises").select("*").eq("id", item.exercise_id).maybeSingle();
 
           if (exerciseResult.error) throw exerciseResult.error;
-          if (workoutExerciseResult.error) throw workoutExerciseResult.error;
+          const candidates = (plannedRows ?? []).filter((row) => row.exercise_id === item.exercise_id);
+          const workoutExercise = candidates.find((row) => Number(row.order ?? row.order_index) === Number(item.order)) ?? candidates[0] ?? null;
           return normalizeExercise(
             item,
             id,
             exerciseResult.data as ExerciseInfo | null,
-            workoutExerciseResult.data as WorkoutExerciseInfo | null,
+            workoutExercise as WorkoutExerciseInfo | null,
           );
         }),
       );
@@ -281,7 +321,7 @@ export default function WorkoutActive() {
     } finally {
       setLoading(false);
     }
-  }, [id]);
+  }, [attachWorkout, id]);
 
   useEffect(() => {
     // This route effect owns the loading and error state for its remote reads.
@@ -408,7 +448,7 @@ export default function WorkoutActive() {
     }, 650);
   }
 
-  function updateSet(exerciseId: string, setIndex: number, field: "weight" | "reps", value: string) {
+  function updateSet(exerciseId: string, setIndex: number, field: "weight" | "reps" | "durationSeconds", value: string) {
     const current = latestExercises.current.find((item) => item.id === exerciseId);
     if (!current) return;
 
@@ -418,26 +458,45 @@ export default function WorkoutActive() {
     commitExercises(latestExercises.current.map((item) => (item.id === exerciseId ? { ...item, sets } : item)));
   }
 
-  function validateSet(exerciseId: string, setIndex: number) {
+  function startRestTimer(seconds: number, exerciseId: string, nextDuration?: NextDurationTimer) {
+    const exerciseName = latestExercises.current.find((item) => item.id === exerciseId)?.exercise?.name ?? "Exercice";
+    setRestTimer(seconds, exerciseId, exerciseName, nextDuration);
+  }
+
+  function startDurationTimer(exerciseId: string, setIndex: number, seconds: number, startImmediately = true) {
+    const exercise = latestExercises.current.find((item) => item.id === exerciseId);
+    const set = exercise?.sets[setIndex];
+    const exerciseName = exercise?.exercise?.name ?? "Exercice";
+    const roundLabel = set?.durationRounds && set.durationRounds > 1 ? ` · tour ${set.durationRound ?? 1}/${set.durationRounds}` : "";
+    const phaseTitle = `${set?.durationGroup ?? "Phase"} · ${set?.durationLabel ?? "Maintien"}${roundLabel}`;
+    setDurationTimer(exerciseId, setIndex, seconds, exerciseName, phaseTitle, startImmediately);
+  }
+
+  function validateSet(exerciseId: string, setIndex: number, durationOverride?: number, startRest = true) {
     const current = latestExercises.current.find((item) => item.id === exerciseId);
     const selectedSet = current?.sets[setIndex];
     if (!current || !selectedSet) return;
 
     const weight = Number(selectedSet.weight);
+    const durationPlan = getDurationPlan(current.workoutExercise?.duration_plan, current.workoutExercise?.reps, current.workoutExercise?.sets);
+    const isDurationExercise = durationPlan.length > 0;
     const reps = Number(selectedSet.reps);
-    if (!Number.isFinite(weight) || weight < 0 || !Number.isFinite(reps) || reps < 1) {
-      setSetError({ exerciseId, message: "Renseigne une charge et au moins une répétition." });
+    const durationSeconds = Number(durationOverride ?? selectedSet.durationSeconds);
+    if (!Number.isFinite(weight) || weight < 0 || (isDurationExercise ? !Number.isFinite(durationSeconds) || durationSeconds < 1 : !Number.isFinite(reps) || reps < 1)) {
+      setSetError({ exerciseId, message: isDurationExercise ? "Renseigne une durée d’au moins une seconde." : "Renseigne une charge et au moins une répétition." });
       return;
     }
 
     const sets = current.sets.map((set, index) =>
-      index === setIndex ? { ...set, weight, reps, completed: true } : { ...set },
+      index === setIndex
+        ? { ...set, weight, ...(isDurationExercise ? { durationSeconds, reps: 0 } : { reps }), completed: true }
+        : { ...set },
     );
     const range = targetRepRange(current.workoutExercise?.reps);
 
     // A validated set in the programmed rep range carries its load forward to the remaining sets.
     // Sets above or below the target range never raise the following loads automatically.
-    if (range && reps >= range.min && reps <= range.max) {
+    if (!isDurationExercise && range && reps >= range.min && reps <= range.max) {
       for (let index = setIndex + 1; index < sets.length; index += 1) {
         if (!sets[index].completed) sets[index] = { ...sets[index], weight };
       }
@@ -449,9 +508,59 @@ export default function WorkoutActive() {
     );
     setSetError(null);
     commitExercises(next);
+
+    if (isDurationExercise) {
+      const nextIndex = sets.findIndex((set, index) => index > setIndex && !set.completed);
+      if (nextIndex >= 0) {
+        const nextDuration = Number(sets[nextIndex].durationSeconds) || 1;
+        const nextSet = sets[nextIndex];
+        const restSeconds = Number(current.workoutExercise?.rest_seconds ?? 90);
+        const roundBoundary = nextSet.durationGroup === selectedSet.durationGroup && nextSet.durationRound !== selectedSet.durationRound;
+        if (roundBoundary && restSeconds > 0) {
+          const nextTitle = `${nextSet.durationGroup ?? "Phase"} · ${nextSet.durationLabel ?? "Maintien"}${nextSet.durationRounds && nextSet.durationRounds > 1 ? ` · tour ${nextSet.durationRound ?? 1}/${nextSet.durationRounds}` : ""}`;
+          startRestTimer(restSeconds, exerciseId, { exerciseId, setIndex: nextIndex, seconds: nextDuration, title: `${current.exercise?.name ?? "Exercice"} · ${nextTitle}` });
+        } else {
+          startDurationTimer(exerciseId, nextIndex, nextDuration, false);
+        }
+      } else {
+        const currentIndex = latestExercises.current.findIndex((item) => item.id === exerciseId);
+        const nextExercise = latestExercises.current.slice(currentIndex + 1).find((item) => !item.done);
+        const restSeconds = Number(current.workoutExercise?.rest_seconds ?? 90);
+        if (nextExercise) {
+          const nextExercisePlan = getDurationPlan(nextExercise.workoutExercise?.duration_plan, nextExercise.workoutExercise?.reps, nextExercise.workoutExercise?.sets);
+          const nextDurationIndex = nextExercise.sets.findIndex((set) => !set.completed);
+          const nextDuration = nextExercisePlan.length && nextDurationIndex >= 0
+            ? {
+              exerciseId: nextExercise.id,
+              setIndex: nextDurationIndex,
+              seconds: Number(nextExercise.sets[nextDurationIndex].durationSeconds) || 1,
+              title: `${nextExercise.exercise?.name ?? "Exercice"} · ${nextExercise.sets[nextDurationIndex].durationGroup ?? "Phase"} · ${nextExercise.sets[nextDurationIndex].durationLabel ?? "Maintien"}`,
+            }
+            : undefined;
+          if (restSeconds > 0) startRestTimer(restSeconds, exerciseId, nextDuration);
+          else if (nextDuration) startDurationTimer(nextDuration.exerciseId, nextDuration.setIndex, nextDuration.seconds, false);
+          else resetTimer();
+        } else {
+          resetTimer();
+        }
+      }
+    } else if (startRest) {
+      startRestTimer(Number(current.workoutExercise?.rest_seconds ?? 90), exerciseId);
+    }
   }
 
+  validateSetRef.current = validateSet;
+
+  useEffect(() => {
+    if (loading || !sessionTimer?.completionPending || !sessionTimer.completionId || !sessionTimer.exerciseId || sessionTimer.setIndex === undefined) return;
+    const { completionId, exerciseId, setIndex, completedElapsedSeconds } = sessionTimer;
+    acknowledgeCompletion(completionId);
+    const alreadyCompleted = latestExercises.current.find((item) => item.id === exerciseId)?.sets[setIndex]?.completed;
+    if (!alreadyCompleted) validateSetRef.current(exerciseId, setIndex, completedElapsedSeconds, false);
+  }, [acknowledgeCompletion, loading, sessionTimer?.completionId, sessionTimer?.completionPending, sessionTimer?.completedElapsedSeconds, sessionTimer?.exerciseId, sessionTimer?.setIndex]);
+
   function reopenSet(exerciseId: string, setIndex: number) {
+    if (sessionTimer?.exerciseId === exerciseId && (sessionTimer.setIndex === undefined || sessionTimer.setIndex === setIndex)) resetTimer();
     const next = latestExercises.current.map((item) => {
       if (item.id !== exerciseId) return item;
       const sets = item.sets.map((set, index) => index === setIndex ? { ...set, completed: false } : set);
@@ -511,6 +620,7 @@ export default function WorkoutActive() {
   /* eslint-enable react-hooks/exhaustive-deps */
 
   async function checkRecord(item: ActiveExercise) {
+    if (getDurationPlan(item.workoutExercise?.duration_plan, item.workoutExercise?.reps, item.workoutExercise?.sets).length > 0) return;
     const completedSets = item.sets.filter((set) => set.completed);
     if (completedSets.length === 0) return;
 
@@ -569,7 +679,7 @@ export default function WorkoutActive() {
   async function finishWorkout() {
     if (!id || finishing) return;
     if (exercises.length === 0 || exercises.some((exercise) => !exercise.done)) {
-      setErrorMessage("Valide chaque série pour terminer les exercices de ta séance.");
+      setErrorMessage("Valide chaque série ou phase chronométrée pour terminer les exercices de ta séance.");
       return;
     }
     if (!navigator.onLine) {
@@ -587,7 +697,9 @@ export default function WorkoutActive() {
 
       const now = new Date().toISOString();
       const volume = exercises.reduce(
-        (total, item) => total + item.sets.reduce((subtotal, set) => subtotal + Number(set.weight) * Number(set.reps) * (Number(item.workoutExercise?.volume_multiplier) === 2 ? 2 : 1), 0),
+        (total, item) => getDurationPlan(item.workoutExercise?.duration_plan, item.workoutExercise?.reps, item.workoutExercise?.sets).length > 0
+          ? total
+          : total + item.sets.reduce((subtotal, set) => subtotal + Number(set.weight) * Number(set.reps) * (Number(item.workoutExercise?.volume_multiplier) === 2 ? 2 : 1), 0),
         0,
       );
 
@@ -607,14 +719,19 @@ export default function WorkoutActive() {
       if (sessionError) throw sessionError;
 
       const performedSets = exercises.flatMap((item) =>
-        item.sets.flatMap((set, index) => set.completed ? [{
+        item.sets.flatMap((set, index) => set.completed ? (() => {
+          const durationExercise = getDurationPlan(item.workoutExercise?.duration_plan, item.workoutExercise?.reps, item.workoutExercise?.sets).length > 0;
+          return [{
           session_id: session.id,
           exercise_id: item.exercise_id,
-          weight: Number(set.weight),
-          reps: Number(set.reps),
-          volume_multiplier: Number(item.workoutExercise?.volume_multiplier) === 2 ? 2 : 1,
+          weight: durationExercise ? 0 : Number(set.weight),
+          reps: durationExercise ? null : Number(set.reps),
+          duration_seconds: durationExercise ? Number(set.durationSeconds) : null,
+          duration_label: durationExercise ? `${set.durationGroup ?? "Bloc"} · ${set.durationLabel ?? "Phase"}${set.durationRounds && set.durationRounds > 1 ? ` · ${set.durationRound ?? 1}/${set.durationRounds}` : ""}` : null,
+          volume_multiplier: durationExercise ? 1 : Number(item.workoutExercise?.volume_multiplier) === 2 ? 2 : 1,
           set_number: index + 1,
-        }] : []),
+          }];
+        })() : []),
       );
 
       if (performedSets.length > 0) {
@@ -626,6 +743,8 @@ export default function WorkoutActive() {
       }
 
       for (const item of exercises) {
+        const durationExercise = getDurationPlan(item.workoutExercise?.duration_plan, item.workoutExercise?.reps, item.workoutExercise?.sets).length > 0;
+        if (durationExercise) continue;
         const bestWeight = getBestWeight(item.sets);
         const oldWeight = Number(item.workoutExercise?.weight ?? 0);
 
@@ -666,6 +785,7 @@ export default function WorkoutActive() {
       }
 
       if (currentCacheKey.current) localStorage.removeItem(currentCacheKey.current);
+      clearWorkout(id);
       navigate(`/workout-history/${session.id}`);
     } catch (error: unknown) {
       console.error("Erreur de fin de séance :", error);
@@ -720,6 +840,7 @@ export default function WorkoutActive() {
       }
       latestExercises.current = [];
       setExercises([]);
+      clearWorkout(id);
       if (!removedOnline) {
         console.info("La suppression de la séance sera retentée dès le retour en ligne.");
       }
@@ -735,6 +856,14 @@ export default function WorkoutActive() {
 
   const totalSets = exercises.reduce((total, item) => total + item.sets.length, 0);
   const completedSets = exercises.reduce((total, item) => total + item.sets.filter((set) => set.completed).length, 0);
+  const totalDurationPhases = exercises.reduce((total, item) => total + item.sets.filter((set) => Number(set.durationSeconds) > 0).length, 0);
+  const completedDurationPhases = exercises.reduce((total, item) => total + item.sets.filter((set) => Number(set.durationSeconds) > 0 && set.completed).length, 0);
+  const totalRepSets = totalSets - totalDurationPhases;
+  const completedRepSets = completedSets - completedDurationPhases;
+  const progressLabel = [
+    totalRepSets > 0 ? `${completedRepSets} / ${totalRepSets} séries` : "",
+    totalDurationPhases > 0 ? `${completedDurationPhases} / ${totalDurationPhases} phases` : "",
+  ].filter(Boolean).join(" · ");
   const completedExercises = exercises.filter((item) => item.done).length;
   const allDone = exercises.length > 0 && completedExercises === exercises.length;
   const progress = totalSets > 0 ? Math.round((completedSets / totalSets) * 100) : 0;
@@ -783,16 +912,16 @@ export default function WorkoutActive() {
       </button>
       {completedSets > 0 && (
         <p id="cancel-workout-hint" className="mt-2 text-xs text-neutral-500">
-          Une série a déjà été validée. Termine la séance pour conserver tes résultats.
+          Une série ou une phase a déjà été validée. Termine la séance pour conserver tes résultats.
         </p>
       )}
 
       <section className="session-summary" aria-label="Progression de la séance">
         <div className="session-summary-top">
           <strong>{completedExercises}<span> / {exercises.length}</span></strong>
-          <span>{completedSets} / {totalSets} séries</span>
+          <span>{progressLabel || `${completedSets} / ${totalSets} séries`}</span>
         </div>
-        <div className="session-progress-track" role="progressbar" aria-label="Séries validées" aria-valuenow={completedSets} aria-valuemin={0} aria-valuemax={totalSets}>
+        <div className="session-progress-track" role="progressbar" aria-label="Étapes validées" aria-valuenow={completedSets} aria-valuemin={0} aria-valuemax={totalSets}>
           <div className="session-progress-fill" style={{ width: `${progress}%` }} />
         </div>
         {allDone && <p className="session-summary-caption">Tout est prêt. Tu peux terminer la séance.</p>}
@@ -809,6 +938,11 @@ export default function WorkoutActive() {
           const expanded = expandedExerciseId === item.id;
           const repRange = item.workoutExercise?.reps;
           const range = targetRepRange(repRange);
+          const durationPlan = getDurationPlan(item.workoutExercise?.duration_plan, repRange, item.workoutExercise?.sets);
+          const durationExercise = durationPlan.length > 0;
+          const durationText = durationExercise
+            ? `${item.sets.length} phases · ${formatDuration(durationPlan.reduce((sum, group) => sum + group.repetitions * group.stages.reduce((groupSum, stage) => groupSum + stage.durationSeconds, 0), 0))}`
+            : `${item.sets.length} séries · ${range ? (range.min === range.max ? `${range.max} reps` : `${range.min}–${range.max} reps`) : `${repRange ?? "répétitions libres"} reps`} · ${item.workoutExercise?.weight ?? 0} kg`;
 
           return (
             <section key={item.id} className={`active-exercise-card${item.done ? " is-complete" : ""}`}>
@@ -822,7 +956,7 @@ export default function WorkoutActive() {
                   <span className="exercise-index">{item.done ? <Check size={18} aria-hidden="true" /> : String(index + 1).padStart(2, "0")}</span>
                   <span>
                     <span className="exercise-name">{item.exercise?.name ?? "Exercice"}</span>
-                    <span className="exercise-meta">{item.sets.length} séries · {range ? (range.min === range.max ? `${range.max} reps` : `${range.min}–${range.max} reps`) : `${repRange ?? "répétitions libres"} reps`} · {item.workoutExercise?.weight ?? 0} kg</span>
+                    <span className="exercise-meta">{durationText}</span>
                   </span>
                 </span>
                 <span className="exercise-state">
@@ -835,38 +969,72 @@ export default function WorkoutActive() {
                 <div className="exercise-set-list">
                   {item.sets.map((set, setIndex) => (
                     <div key={setIndex} className={`set-row${set.completed ? " is-complete" : ""}`}>
-                      <span className="set-number">Série {setIndex + 1}</span>
-                      <div className="set-field">
-                        <label htmlFor={`weight-${item.id}-${setIndex}`}>Poids · kg</label>
-                        <input
-                          id={`weight-${item.id}-${setIndex}`}
-                          type="number"
-                          inputMode="decimal"
-                          min="0"
-                          step="0.5"
-                          value={set.weight}
-                          disabled={set.completed}
-                          onChange={(event) => updateSet(item.id, setIndex, "weight", event.target.value)}
-                          aria-label={`Poids de la série ${setIndex + 1} de ${item.exercise?.name ?? "l’exercice"}, en kilogrammes`}
-                        />
-                      </div>
-                      <div className="set-field">
-                        <label htmlFor={`reps-${item.id}-${setIndex}`}>Répétitions</label>
-                        <input
-                          id={`reps-${item.id}-${setIndex}`}
-                          type="number"
-                          inputMode="numeric"
-                          min="1"
-                          step="1"
-                          value={set.reps}
-                          disabled={set.completed}
-                          onChange={(event) => updateSet(item.id, setIndex, "reps", event.target.value)}
-                          aria-label={`Répétitions de la série ${setIndex + 1} de ${item.exercise?.name ?? "l’exercice"}`}
-                        />
-                      </div>
+                      {durationExercise ? <>
+                        <span className="set-number">{String(setIndex + 1).padStart(2, "0")}</span>
+                        <div className="set-field set-field--duration">
+                          <label htmlFor={`duration-${item.id}-${setIndex}`}>{set.durationGroup ?? "Phase"} · {set.durationLabel ?? "Maintien"}{set.durationRounds && set.durationRounds > 1 ? ` · ${set.durationRound ?? 1}/${set.durationRounds}` : ""}</label>
+                          <div className="set-field__duration-input"><input
+                            id={`duration-${item.id}-${setIndex}`}
+                            type="number"
+                            inputMode="numeric"
+                            min="1"
+                            step="1"
+                            value={set.durationSeconds ?? ""}
+                            disabled={set.completed || (sessionTimer?.kind === "duration" && sessionTimer.exerciseId === item.id && sessionTimer.setIndex === setIndex)}
+                            onChange={(event) => updateSet(item.id, setIndex, "durationSeconds", event.target.value)}
+                            aria-label={`Durée de la phase ${set.durationLabel ?? setIndex + 1} de ${item.exercise?.name ?? "l’exercice"}, en secondes`}
+                          /><span>sec</span></div>
+                        </div>
+                      </> : <>
+                        <span className="set-number">Série {setIndex + 1}</span>
+                        <div className="set-field">
+                          <label htmlFor={`weight-${item.id}-${setIndex}`}>Poids · kg</label>
+                          <input
+                            id={`weight-${item.id}-${setIndex}`}
+                            type="number"
+                            inputMode="decimal"
+                            min="0"
+                            step="0.5"
+                            value={set.weight}
+                            disabled={set.completed}
+                            onChange={(event) => updateSet(item.id, setIndex, "weight", event.target.value)}
+                            aria-label={`Poids de la série ${setIndex + 1} de ${item.exercise?.name ?? "l’exercice"}, en kilogrammes`}
+                          />
+                        </div>
+                        <div className="set-field">
+                          <label htmlFor={`reps-${item.id}-${setIndex}`}>Répétitions</label>
+                          <input
+                            id={`reps-${item.id}-${setIndex}`}
+                            type="number"
+                            inputMode="numeric"
+                            min="1"
+                            step="1"
+                            value={set.reps}
+                            disabled={set.completed}
+                            onChange={(event) => updateSet(item.id, setIndex, "reps", event.target.value)}
+                            aria-label={`Répétitions de la série ${setIndex + 1} de ${item.exercise?.name ?? "l’exercice"}`}
+                          />
+                        </div>
+                      </>}
                       {set.completed ? (
                         <button type="button" className="set-confirm-button is-ready" onClick={() => reopenSet(item.id, setIndex)} aria-label={`Corriger la série ${setIndex + 1}`}>
                           <Check size={17} aria-hidden="true" /><span>Corriger</span>
+                        </button>
+                      ) : durationExercise ? (
+                        <button type="button" className="set-confirm-button is-ready" disabled={Boolean(sessionTimer?.completionPending) || Boolean(sessionTimer?.kind === "duration" && sessionTimer.remainingSeconds && !(sessionTimer.exerciseId === item.id && sessionTimer.setIndex === setIndex))} onClick={() => {
+                          if (sessionTimer?.kind === "duration" && sessionTimer.exerciseId === item.id && sessionTimer.setIndex === setIndex) {
+                            if (sessionTimer.running) stopTimer();
+                            else resumeSessionTimer();
+                          } else if (sessionTimer?.kind === "rest" && sessionTimer.remainingSeconds > 0) {
+                            setPendingDurationStart({
+                              exerciseId: item.id,
+                              setIndex,
+                              seconds: Number(set.durationSeconds) || 1,
+                              label: `${item.exercise?.name ?? "Exercice"} · ${set.durationGroup ?? "Phase"} · ${set.durationLabel ?? "Maintien"}`,
+                            });
+                          } else startDurationTimer(item.id, setIndex, Number(set.durationSeconds));
+                        }} aria-label={`${sessionTimer?.kind === "duration" && sessionTimer.exerciseId === item.id && sessionTimer.setIndex === setIndex ? sessionTimer.completionPending ? "Validation" : sessionTimer.running ? "Terminer" : sessionTimer.remainingSeconds === 0 || sessionTimer.remainingSeconds === sessionTimer.totalSeconds ? "Démarrer" : "Reprendre" : "Démarrer"} le chronomètre de la phase ${set.durationLabel ?? setIndex + 1}`}>
+                          <Play size={16} aria-hidden="true" /><span>{sessionTimer?.kind === "duration" && sessionTimer.exerciseId === item.id && sessionTimer.setIndex === setIndex ? sessionTimer.completionPending ? "Validation…" : sessionTimer.running ? "Terminer" : sessionTimer.remainingSeconds === 0 || sessionTimer.remainingSeconds === sessionTimer.totalSeconds ? "Démarrer" : "Reprendre" : "Démarrer"}</span>
                         </button>
                       ) : (
                         <button type="button" className="set-confirm-button is-ready" onClick={() => validateSet(item.id, setIndex)} aria-label={`Valider la série ${setIndex + 1}`}>
@@ -876,7 +1044,7 @@ export default function WorkoutActive() {
                     </div>
                   ))}
                   {setError?.exerciseId === item.id && <p role="alert" className="set-error">{setError.message}</p>}
-                  {item.done && <p className="px-2 pb-1 text-xs font-medium text-lime-300">Exercice terminé · toutes les séries sont validées</p>}
+                  {item.done && <p className="px-2 pb-1 text-xs font-medium text-lime-300">{durationExercise ? "Protocole terminé · toutes les phases sont validées" : "Exercice terminé · toutes les séries sont validées"}</p>}
                 </div>
               )}
             </section>
@@ -901,8 +1069,26 @@ export default function WorkoutActive() {
         disabled={!allDone || finishing || cancelling || syncStatus !== "saved"}
         className="finish-workout-button w-full rounded-2xl bg-white py-4 font-semibold disabled:opacity-40"
       >
-        {finishing ? "Enregistrement de la séance…" : allDone ? "Terminer la séance" : "Valide toutes les séries"}
+        {finishing ? "Enregistrement de la séance…" : allDone ? "Terminer la séance" : totalDurationPhases > 0 ? "Valide les séries et les phases" : "Valide toutes les séries"}
       </button>
+
+      {pendingDurationStart && (
+        <div className="modal-overlay" onClick={(event) => { if (event.target === event.currentTarget) setPendingDurationStart(null); }}>
+          <section className="rest-skip-confirmation modal-panel" role="alertdialog" aria-modal="true" aria-labelledby="rest-skip-confirmation-title">
+            <p className="rest-skip-confirmation__eyebrow">Repos en cours</p>
+            <h2 id="rest-skip-confirmation-title">Le repos n’est pas terminé</h2>
+            <p className="rest-skip-confirmation__message">Souhaites-tu tout de même poursuivre vers la prochaine série&nbsp;?</p>
+            <p className="rest-skip-confirmation__detail">Le chrono du repos sera remplacé par celui de <strong>{pendingDurationStart.label}</strong>.</p>
+            <div className="rest-skip-confirmation__actions">
+              <button type="button" className="rest-skip-confirmation__cancel" onClick={() => setPendingDurationStart(null)}>Continuer le repos</button>
+              <button type="button" className="rest-skip-confirmation__confirm" onClick={() => {
+                startDurationTimer(pendingDurationStart.exerciseId, pendingDurationStart.setIndex, pendingDurationStart.seconds);
+                setPendingDurationStart(null);
+              }}>Poursuivre</button>
+            </div>
+          </section>
+        </div>
+      )}
     </div>
   );
 }

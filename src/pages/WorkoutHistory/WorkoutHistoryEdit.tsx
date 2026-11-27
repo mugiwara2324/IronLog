@@ -4,6 +4,7 @@ import { useNavigate, useParams } from "react-router-dom";
 
 import { supabase } from "../../lib/supabase";
 import { recalculateExerciseRecord } from "../../services/recordService";
+import { formatDuration } from "../../utils/durationPlan";
 
 export default function WorkoutHistoryEdit() {
   const { id } = useParams();
@@ -25,6 +26,8 @@ export default function WorkoutHistoryEdit() {
         exercise_id,
         weight,
         reps,
+        duration_seconds,
+        duration_label,
         set_number,
         exercises(
           name
@@ -75,7 +78,8 @@ export default function WorkoutHistoryEdit() {
         .from("performed_sets")
         .update({
           weight: Number(set.weight),
-          reps: Number(set.reps),
+          reps: set.duration_seconds !== null && set.duration_seconds !== undefined ? null : Number(set.reps),
+          duration_seconds: set.duration_seconds !== null && set.duration_seconds !== undefined ? Number(set.duration_seconds) : null,
         })
         .eq("id", set.id);
 
@@ -97,6 +101,7 @@ export default function WorkoutHistoryEdit() {
         `
       weight,
       reps,
+      duration_seconds,
       volume_multiplier
     `,
       )
@@ -115,6 +120,7 @@ export default function WorkoutHistoryEdit() {
     let volume = 0;
 
     (updatedSets ?? []).forEach((set: any) => {
+      if (Number(set.duration_seconds) > 0) return;
       volume += Number(set.weight) * Number(set.reps) * (Number(set.volume_multiplier) === 2 ? 2 : 1);
     });
 
@@ -182,7 +188,8 @@ export default function WorkoutHistoryEdit() {
             <h2 className="font-bold text-lg">{set.exercises?.name}</h2>
 
             <p className="text-neutral-400 mt-2">
-              Série {set.set_number ?? index + 1}
+              {set.duration_seconds ? set.duration_label ?? `Phase ${set.set_number ?? index + 1}` : `Série ${set.set_number ?? index + 1}`}
+              {set.duration_seconds ? ` · ${formatDuration(Number(set.duration_seconds))}` : ""}
             </p>
 
             <div
@@ -208,21 +215,13 @@ export default function WorkoutHistoryEdit() {
                 />
               </label>
 
-              <label className="block w-full">
+              {set.duration_seconds !== null && set.duration_seconds !== undefined ? <label className="block w-full">
+                <span className="field-label">Durée · secondes</span>
+                <input id={`history-duration-${set.id}`} type="number" min="1" value={set.duration_seconds} onChange={(e) => updateSet(index, "duration_seconds", e.target.value)} className="bg-neutral-800 rounded-xl p-3 w-full" />
+              </label> : <label className="block w-full">
                 <span className="field-label">Répétitions</span>
-                <input
-                  id={`history-reps-${set.id}`}
-                  type="number"
-                  value={set.reps}
-                  onChange={(e) => updateSet(index, "reps", e.target.value)}
-                  className="
-                  bg-neutral-800
-                  rounded-xl
-                  p-3
-                  w-full
-                  "
-                />
-              </label>
+                <input id={`history-reps-${set.id}`} type="number" min="1" value={set.reps} onChange={(e) => updateSet(index, "reps", e.target.value)} className="bg-neutral-800 rounded-xl p-3 w-full" />
+              </label>}
             </div>
           </div>
         ))}

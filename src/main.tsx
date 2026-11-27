@@ -21,6 +21,14 @@ import {
 applyThemePreference(getThemePreference());
 applyGlassTransparency(getGlassTransparency());
 
+// Vite reloads the whole page by default when a lazy-loaded chunk is unavailable.
+// On a weak connection that can create a reload loop and leave the app blank.
+// Let React's error boundary show its recovery screen instead.
+window.addEventListener("vite:preloadError", (event) => {
+  event.preventDefault();
+  console.error("Un module de la page n’a pas pu être chargé. Le rechargement automatique a été arrêté.", event);
+});
+
 ReactDOM.createRoot(document.getElementById("root")!).render(
   <React.StrictMode>
     <AuthProvider>

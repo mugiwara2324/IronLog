@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 
 import { useNavigate, useSearchParams } from "react-router-dom";
-import { ArrowRight } from "lucide-react";
+import ArrowRight from "lucide-react/dist/esm/icons/arrow-right.mjs";
 
 import {
   createWorkout,

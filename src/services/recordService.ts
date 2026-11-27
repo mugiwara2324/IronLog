@@ -36,11 +36,13 @@ export async function recalculateExerciseRecord(
       `
       weight,
       reps,
-      volume_multiplier
+      volume_multiplier,
+      duration_seconds
     `,
     )
     .eq("exercise_id", exerciseId)
-    .in("session_id", sessionIds);
+    .in("session_id", sessionIds)
+    .is("duration_seconds", null);
 
   if (setError) {
     console.error("Erreur récupération séries :", setError);

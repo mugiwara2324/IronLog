@@ -16,53 +16,71 @@ export default function ExerciseEdit() {
   const [exercise, setExercise] = useState<any>(null);
 
   const [workoutExercise, setWorkoutExercise] = useState<any>(null);
+  const [loading, setLoading] = useState(true);
 
-  const [sets, setSets] = useState(0);
+  const [sets, setSets] = useState("");
 
   const [reps, setReps] = useState("");
 
-  const [weight, setWeight] = useState(0);
+  const [weight, setWeight] = useState("");
+  const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
   useEffect(() => {
+    let isMounted = true;
+
     async function load() {
       if (!id || !workoutExerciseId) {
+        setErrorMessage("La séance associée à cet exercice est introuvable.");
+        setLoading(false);
         return;
       }
-      const { data: exerciseData } = await supabase
-        .from("exercises")
-        .select("*")
-        .eq("id", id)
-        .limit(1);
+      setLoading(true);
+      setErrorMessage(null);
 
-      setExercise(exerciseData && exerciseData[0] ? exerciseData[0] : null);
+      try {
+        const [exerciseResult, workoutResult] = await Promise.all([
+          supabase.from("exercises").select("*").eq("id", id).limit(1),
+          supabase.from("workout_exercises").select("*").eq("id", workoutExerciseId).limit(1),
+        ]);
+        if (exerciseResult.error) throw exerciseResult.error;
+        if (workoutResult.error) throw workoutResult.error;
 
-      const { data: workoutData } = await supabase
-        .from("workout_exercises")
-        .select("*")
-        .eq("id", workoutExerciseId)
-        .limit(1);
+        const exerciseData = exerciseResult.data?.[0] ?? null;
+        const wd = workoutResult.data?.[0] ?? null;
+        if (!exerciseData || !wd) throw new Error("Données d’exercice introuvables.");
+        if (!isMounted) return;
 
-      const wd = workoutData && workoutData[0] ? workoutData[0] : null;
-
-      setWorkoutExercise(wd);
-
-      if (wd) {
-        setSets(wd.sets);
-
-        setReps(wd.reps);
-
-        setWeight(wd.weight);
+        setExercise(exerciseData);
+        setWorkoutExercise(wd);
+        setSets(wd.sets == null ? "" : String(wd.sets));
+        setReps(wd.reps == null ? "" : String(wd.reps));
+        setWeight(wd.weight == null ? "" : String(wd.weight));
+      } catch (error) {
+        console.error("Erreur chargement de l’exercice :", error);
+        if (isMounted) setErrorMessage("Impossible de charger cet exercice. Vérifie ta connexion puis réessaie.");
+      } finally {
+        if (isMounted) setLoading(false);
       }
     }
 
-    load();
+    // This route effect owns the loading state for its remote reads.
+    // eslint-disable-next-line react-hooks/set-state-in-effect
+    void load();
+    return () => { isMounted = false; };
   }, [id, workoutExerciseId]);
 
-  if (!exercise || !workoutExercise) {
-    return <div>Chargement...</div>;
-  }
+  if (loading) return <div className="page-loading-state" role="status">Chargement de l’exercice…</div>;
+  if (!exercise || !workoutExercise) return <div className="rounded-2xl border border-[var(--line)] bg-neutral-900 p-5" role="alert"><p>{errorMessage ?? "Cet exercice n’est plus disponible."}</p><button type="button" onClick={() => navigate(-1)} className="page-back-control mt-4 rounded-xl px-4 py-2">Retour</button></div>;
 
   async function save() {
+    const numericSets = Number(sets);
+    const numericWeight = Number(weight);
+    if (!Number.isInteger(numericSets) || numericSets < 1 || !Number.isFinite(numericWeight) || numericWeight < 0 || !reps.trim()) {
+      setErrorMessage("Renseigne au moins une série, les répétitions et un poids valide.");
+      return;
+    }
+    setErrorMessage(null);
+
     const { data: oldExerciseData } = await supabase
       .from("workout_exercises")
       .select("*")
@@ -78,19 +96,24 @@ export default function ExerciseEdit() {
 
     // Vérifie si le poids a changé
 
-    if (oldExercise.weight !== weight) {
+    if (Number(oldExercise.weight) !== numericWeight) {
       await supabase.from("weight_history").insert({
         exercise_id: id,
         old_weight: oldExercise.weight,
-        new_weight: weight,
+        new_weight: numericWeight,
         date: new Date().toISOString(),
       });
     }
 
-    await supabase
+    const { error } = await supabase
       .from("workout_exercises")
-      .update({ sets, reps, weight })
+      .update({ sets: numericSets, reps, weight: numericWeight })
       .eq("id", workoutExerciseId);
+
+    if (error) {
+      setErrorMessage("La modification n’a pas pu être enregistrée. Réessaie.");
+      return;
+    }
 
     navigate(-1);
   }
@@ -126,7 +149,8 @@ export default function ExerciseEdit() {
             id="edit-exercise-sets"
             type="number"
             value={sets}
-            onChange={(e) => setSets(Number(e.target.value))}
+            min="1"
+            onChange={(e) => setSets(e.target.value)}
             className="
                 w-full
                 bg-neutral-900
@@ -159,7 +183,9 @@ export default function ExerciseEdit() {
             id="edit-exercise-weight"
             type="number"
             value={weight}
-            onChange={(e) => setWeight(Number(e.target.value))}
+            min="0"
+            step="0.5"
+            onChange={(e) => setWeight(e.target.value)}
             className="
                 w-full
                 bg-neutral-900
@@ -169,6 +195,8 @@ export default function ExerciseEdit() {
           />
         </div>
       </div>
+
+      {errorMessage && <p role="alert" className="mt-4 text-sm text-red-400">{errorMessage}</p>}
 
       <button
         onClick={save}

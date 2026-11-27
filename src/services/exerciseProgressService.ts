@@ -25,10 +25,11 @@ export async function getExerciseProgressPoints(
   const dates = new Map(sessions.map((session) => [session.id, session.finished_at]));
   let query = supabase
     .from("performed_sets")
-    .select("session_id, exercise_id, weight, reps, volume_multiplier")
+    .select("session_id, exercise_id, weight, reps, volume_multiplier, duration_seconds")
     .in("session_id", sessions.map((session) => session.id));
 
   if (exerciseId) query = query.eq("exercise_id", exerciseId);
+  query = query.is("duration_seconds", null);
 
   const { data: sets, error: setsError } = await query;
   if (setsError) throw setsError;

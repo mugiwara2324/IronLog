@@ -11,7 +11,12 @@ import { useAuth } from "../../auth/AuthProvider";
 import { useLocation, useNavigate } from "react-router-dom";
 import { deleteAccount } from "../../services/profileService";
 import AppearanceSettings from "../../components/Profile/AppearanceSettings";
-import { Activity, ArrowLeft, ChevronRight, Settings, Target, UserRound } from "lucide-react";
+import Activity from "lucide-react/dist/esm/icons/activity.mjs";
+import ArrowLeft from "lucide-react/dist/esm/icons/arrow-left.mjs";
+import ChevronRight from "lucide-react/dist/esm/icons/chevron-right.mjs";
+import Settings from "lucide-react/dist/esm/icons/settings.mjs";
+import Target from "lucide-react/dist/esm/icons/target.mjs";
+import UserRound from "lucide-react/dist/esm/icons/user-round.mjs";
 
 export default function Profile() {
   const navigate = useNavigate();
